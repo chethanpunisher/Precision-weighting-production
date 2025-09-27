@@ -51,7 +51,7 @@ void EMA_Reset(EMA_Filter_t *filter);
 // Filter coefficients and lengths
 extern const float fir_coefficients[];
 #define FIR_LENGTH 5
-#define MA_LENGTH 100 // Moving average window size
+#define MA_LENGTH 50 // Moving average window size
 
 #ifdef __cplusplus
 }

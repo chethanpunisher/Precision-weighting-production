@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "eeprom.h"
 
 /* Force calibration at power-up even if EEPROM has constants (set to 1 to force) */
@@ -43,6 +44,10 @@ static int32_t ma_buffer[MA_LENGTH];
 // LCD hold behavior
 #define DISPLAY_HOLD_THRESHOLD_G 0.01f
 #define DISPLAY_HOLD_SAMPLES 10     // ~1s at 100ms loop
+// Dynamic hold thresholds (coarse/fine with hysteresis)
+#define HOLD_COARSE_THRESHOLD_G 0.5f
+#define HOLD_FINE_THRESHOLD_G   0.05f
+#define HOLD_HYSTERESIS_EXIT_G  0.2f
 
 // Forward declarations
 static float ADC_To_Voltage(int32_t adc_value);
@@ -59,6 +64,19 @@ static void APP_RunConsolidatedCalibration(void);
 static void APP_PollPB3_Button(void);
 static uint8_t APP_ReadPA3_Debounced(void);
 static void APP_PollPB4_GravityButton(void);
+static float APP_SnapToNearest10g(float value_g);
+// Snap helper: if within ±0.1g of a 10g multiple (…, 0, 10, 20, …, 100, …),
+// return that exact multiple; otherwise return the original value
+static float APP_SnapToNearest10g(float value_g)
+{
+    float nearest10 = roundf(value_g / 10.0f) * 10.0f;
+    float diff = value_g - nearest10;
+    if (diff < 0.0f) diff = -diff;
+    if (diff <= 0.1f) {
+        return nearest10;
+    }
+    return value_g;
+}
 
 // Splash/LCD hold to allow MA filter to settle
 static uint32_t g_ma_startup_deadline_ms = 0;
@@ -71,6 +89,8 @@ static float g_display_hold_value = 0.0f;
 static uint16_t g_display_hold_stable_count = 0;
 static float g_prev_ma_for_stability = 0.0f;
 static uint8_t g_prev_ma_initialized = 0;
+// Fine/coarse threshold state for hold logic
+static uint8_t g_hold_fine_active = 0;
 
 // Gravity mode state
 static uint8_t g_gravity_active = 0;      // 1 when in gravity mode
@@ -640,7 +660,7 @@ void APP_DisplayWeights(int32_t adc_value) {
         return;
     }
 
-    // Stability hold logic for MAw on LCD
+    // Stability hold logic for MAw on LCD (dynamic thresholds)
     if (!g_prev_ma_initialized) {
         g_prev_ma_initialized = 1;
         g_prev_ma_for_stability = ma_weight;
@@ -648,11 +668,29 @@ void APP_DisplayWeights(int32_t adc_value) {
         g_display_hold_active = 0;
         g_display_hold_value = 0.0f;
     } else {
+        // Determine current dynamic threshold
+        float hold_threshold = g_hold_fine_active ? HOLD_FINE_THRESHOLD_G : HOLD_COARSE_THRESHOLD_G;
+
+        // Evaluate deviation from the current baseline (held value if active, otherwise last stability reference)
+        float baseline = g_display_hold_active ? g_display_hold_value : g_prev_ma_for_stability;
+        float delta_from_baseline = ma_weight - baseline;
+        if (delta_from_baseline < 0.0f) delta_from_baseline = -delta_from_baseline;
+
+        // Enter fine mode when a large deviation occurs (>= 0.5g)
+        if (!g_hold_fine_active && delta_from_baseline >= HOLD_COARSE_THRESHOLD_G) {
+            g_hold_fine_active = 1;
+        }
+
         if (g_display_hold_active) {
             // Release hold only when deviation from held value exceeds threshold
             float delta_hold = ma_weight - g_display_hold_value;
             if (delta_hold < 0.0f) delta_hold = -delta_hold;
-            if (delta_hold > DISPLAY_HOLD_THRESHOLD_G) {
+            // If deviation exceeds hysteresis exit while settled, revert to coarse mode
+            if (g_hold_fine_active && delta_hold > HOLD_HYSTERESIS_EXIT_G) {
+                g_hold_fine_active = 0;
+                hold_threshold = HOLD_COARSE_THRESHOLD_G;
+            }
+            if (delta_hold > hold_threshold) {
                 g_display_hold_active = 0;
                 g_display_hold_stable_count = 0;
             }
@@ -662,7 +700,7 @@ void APP_DisplayWeights(int32_t adc_value) {
             // Build up stability counter based on consecutive small changes
             float delta_prev = ma_weight - g_prev_ma_for_stability;
             if (delta_prev < 0.0f) delta_prev = -delta_prev;
-            if (delta_prev <= DISPLAY_HOLD_THRESHOLD_G) {
+            if (delta_prev <= hold_threshold) {
                 if (g_display_hold_stable_count < 0xFFFF) g_display_hold_stable_count++;
                 if (g_display_hold_stable_count >= DISPLAY_HOLD_SAMPLES) {
                     g_display_hold_active = 1;
@@ -682,6 +720,8 @@ void APP_DisplayWeights(int32_t adc_value) {
     if (display_ma < DISPLAY_HOLD_THRESHOLD_G) {
         display_ma = 0.0f;
     }
+    // Snap display to exact 10g multiples when within ±0.1g (e.g., 9.924→10.000, 99.95→100.000)
+    display_ma = APP_SnapToNearest10g(display_ma);
 
     char line2[17];
     int n2 = snprintf(line2, sizeof(line2), "MAw:%7.3fg",  display_ma);
